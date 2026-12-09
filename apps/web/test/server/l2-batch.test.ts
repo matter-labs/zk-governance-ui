@@ -3,6 +3,7 @@ import { upgradeProposalId } from "@/common/proposal";
 import { clearCache } from "@/.server/cache";
 import { findL2ProposalInBatch, upgradeBatch, L1_MESSENGER } from "@/.server/flows/l2-batch";
 import { findL2ProposalForUpgrade } from "@/.server/flows/l2";
+import { RpcError } from "@/.server/chain/jsonrpc";
 import {
   type PublicClient,
   type Hex,
@@ -18,6 +19,12 @@ const state = vi.hoisted(() => ({
   input: "0x" as Hex,
   request: vi.fn(),
   scans: vi.fn(),
+  // The handler's L2_PROTOCOL_GOVERNOR from this block on (else always `governor`): a handler
+  // upgrade that moves it to another timelock.
+  senderChangedAt: null as bigint | null,
+  // No state before this block: reads there fail as a pruned node's do.
+  prunedBefore: null as bigint | null,
+  senderReads: [] as (bigint | undefined)[],
 }));
 const governor = "0x0000000000000000000000000000000000000001" as const;
 const handler = "0x0000000000000000000000000000000000000002" as const;
@@ -56,11 +63,36 @@ vi.mock("@/.server/rpc", () => ({
   l2: async () => client,
   l1: {
     getTransaction: async () => ({ to: handler, input: state.input }),
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({
+      functionName,
+      blockNumber,
+    }: {
+      functionName: string;
+      blockNumber?: bigint;
+    }) => {
       if (functionName !== "L2_PROTOCOL_GOVERNOR") throw new Error(`unexpected ${functionName}`);
-      return governor;
+      state.senderReads.push(blockNumber);
+      if (
+        blockNumber !== undefined &&
+        state.prunedBefore !== null &&
+        blockNumber < state.prunedBefore
+      )
+        throw new Error("missing trie node");
+      const changed =
+        state.senderChangedAt !== null &&
+        (blockNumber === undefined || blockNumber >= state.senderChangedAt);
+      return changed ? handler : governor;
     },
   },
+  lanes: () => ({
+    call: {
+      request: async (method: string, [, block]: [string, Hex]) => {
+        if (state.prunedBefore !== null && BigInt(block) < state.prunedBefore)
+          throw new RpcError(-32000, "missing trie node", null, "call", method);
+        return "0x0";
+      },
+    },
+  }),
 }));
 function messageLog(body: Hex = "0x1234", from: Hex = governor) {
   return {
@@ -77,6 +109,9 @@ function messageLog(body: Hex = "0x1234", from: Hex = governor) {
 beforeEach(async () => {
   clearCache();
   state.unsupported = false;
+  state.senderChangedAt = null;
+  state.prunedBefore = null;
+  state.senderReads = [];
   state.request.mockClear();
   state.scans.mockClear();
   state.input = encodeFunctionData({
@@ -183,4 +218,38 @@ it("does not trust batch metadata from a start call for another proposal", async
     summary: null,
   });
   expect(state.request).not.toHaveBeenCalled();
+});
+
+it("takes the sender startUpgrade checked, not one a later handler upgrade set", async () => {
+  // Started in block 400; the handler moved L2_PROTOCOL_GOVERNOR to another timelock in block 500.
+  state.senderChangedAt = 500n;
+  const found = {
+    governor,
+    proposalId: "42",
+    executedTx: txHash,
+    title: null,
+    summary: null,
+  };
+  expect(
+    await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash, startedBlock: 400n })
+  ).toEqual(found);
+  // Read in the state the start transaction ran on.
+  expect(state.senderReads).toEqual([399n]);
+  // On the discovery path too.
+  clearCache();
+  state.unsupported = true;
+  expect(
+    await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash, startedBlock: 400n })
+  ).toEqual(found);
+  // The current sender alone is not this upgrade's.
+  clearCache();
+  expect(await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash })).toBeNull();
+});
+
+it("takes the current sender on a node without state at the start", async () => {
+  state.prunedBefore = 450n;
+  expect(
+    await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash, startedBlock: 400n })
+  ).toEqual({ governor, proposalId: "42", executedTx: txHash, title: null, summary: null });
+  expect(state.senderReads).toEqual([399n, undefined]);
 });

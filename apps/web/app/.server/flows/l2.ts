@@ -28,7 +28,7 @@ import {
 } from "../chain/l2-index";
 import { findBlockByTimestamp, getLogs } from "../logs";
 import { type L2Head, l1, l2, network, servedHead } from "../rpc";
-import { callTo, topicOf } from "./common";
+import { callTo, hasArchiveState, topicOf } from "./common";
 import { L1_MESSENGER, findL2ProposalInBatch, upgradeBatch } from "./l2-batch";
 
 // ZKsync Era side of governance: the protocol governor whose executed proposals start L1 upgrades.
@@ -320,7 +320,12 @@ async function executedFromIndex(
 export async function findL2ProposalForUpgrade(
   l1Id: Hex,
   creationTimestamp: number,
-  options: { startedTxHash?: Hex; strategy?: "batch" | "legacy"; page?: boolean } = {}
+  options: {
+    startedTxHash?: Hex;
+    startedBlock?: bigint;
+    strategy?: "batch" | "legacy";
+    page?: boolean;
+  } = {}
 ) {
   const match = await matchL2ProposalForUpgrade(l1Id, creationTimestamp, options);
   if (!match) return null;
@@ -378,7 +383,11 @@ export async function l2TxTime(txHash: Hex): Promise<number | null> {
 async function matchL2ProposalForUpgrade(
   l1Id: Hex,
   creationTimestamp: number,
-  { startedTxHash, strategy = "batch" }: { startedTxHash?: Hex; strategy?: "batch" | "legacy" } = {}
+  {
+    startedTxHash,
+    startedBlock,
+    strategy = "batch",
+  }: { startedTxHash?: Hex; startedBlock?: bigint; strategy?: "batch" | "legacy" } = {}
 ) {
   const client = await l2();
   const net = await network();
@@ -394,7 +403,7 @@ async function matchL2ProposalForUpgrade(
       // Only a message from it can be the upgrade: read once, when a message's body matches.
       let sender: Promise<Address> | undefined;
       const upgradeSent = () => {
-        sender ??= upgradeSender(upgradeHandler);
+        sender ??= senderAtStart(upgradeHandler, startedBlock);
         return sender;
       };
       if (strategy === "batch" && startedTxHash) {
@@ -466,6 +475,22 @@ function upgradeSender(handler: Address, at: { blockNumber?: bigint } = {}) {
     functionName: "L2_PROTOCOL_GOVERNOR",
     ...at,
   });
+}
+
+/**
+ * The sender startUpgrade checked when it ran in block `startedBlock`: L2_PROTOCOL_GOVERNOR in the
+ * state before that block (a handler upgrade may change it later). Without the block, or on a node
+ * that keeps no state there, the current one. Rejects when the node gives no answer.
+ */
+async function senderAtStart(handler: Address, startedBlock?: bigint): Promise<Address> {
+  if (startedBlock === undefined || startedBlock <= 0n) return upgradeSender(handler);
+  const before = startedBlock - 1n;
+  try {
+    return await upgradeSender(handler, { blockNumber: before });
+  } catch (error) {
+    if (await hasArchiveState(handler, before)) throw error;
+    return upgradeSender(handler);
+  }
 }
 
 /** Kept for good only when the execution is final: its receipt never changes. */
