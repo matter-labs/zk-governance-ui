@@ -26,6 +26,7 @@ import {
   FIRST_LOG,
   GOVERNORS,
   HEAD,
+  TIMELOCK,
   executionTx,
   fakeEra,
   firstBlockAt,
@@ -75,6 +76,7 @@ vi.mock("@/.server/rpc", async (importOriginal) => {
       readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
         if (functionName === "upgradeState")
           return state.upgradeStates.get(String(args[0]).toLowerCase()) ?? 4;
+        if (functionName === "L2_PROTOCOL_GOVERNOR") return TIMELOCK;
         throw new Error(`unexpected L1 read ${functionName}`);
       },
     },
@@ -122,6 +124,24 @@ const UNPINNED = { ...MAINNET, chainId: 11155111 };
 const headTime = timeOf(HEAD);
 const START_FROM = firstBlockAt(headTime - 30n * DAY);
 const body = (k: number) => toHex(`upgrade ${k}`);
+// L2BaseToken: what sends a withdrawal's message to L1, never an upgrade.
+const BASE_TOKEN: Address = "0x000000000000000000000000000000000000800a";
+
+/** `p`'s upgrade `k`: its message `index` of `of`, proven by the transaction's `log`th L2 → L1 log. */
+const startableOf = (p: EraProposal, of: number) => (k: number, index: number, log: number) => ({
+  l2ProposalId: toHex(proposalIdOf(p.description)),
+  executedTx: executionTx(p),
+  message: { index, of },
+  ok: true,
+  l1ProposalId: keccak256(body(k)),
+  data: {
+    l2BatchNumber: "0x1f4",
+    l2MessageIndex: numberToHex(logProofFor(log).id),
+    l2TxNumberInBatch: "0x3",
+    proof: logProofFor(log).proof,
+    proposal: body(k),
+  },
+});
 
 function scenario(): EraProposal[] {
   return [
@@ -579,43 +599,33 @@ describe("the flows on the index", () => {
   });
 
   it("list each upgrade an execution sends to L1, each with the proof of its own L2 → L1 log", async () => {
-    // One execution: an L2 → L1 log of another kind, then four messages: upgrades 5, 6 (started
-    // on L1), 7, and 5 again.
+    // One execution: an L2 → L1 log of another kind, then five messages: upgrades 5, a withdrawal
+    // (another sender, never an upgrade, though its upgradeState reads 0), 6 (started on L1), 7,
+    // and 5 again.
     const many: EraProposal = {
       governor: P,
       description: "several upgrades",
       created: START_FROM - 500_000n,
       executed: START_FROM + 400n,
       state: 7,
-      messages: [body(5), body(6), body(7), body(5)],
+      messages: [body(5), { body: body(8), sender: BASE_TOKEN }, body(6), body(7), body(5)],
       otherL2ToL1Logs: 1,
     };
     state.upgradeStates.set(keccak256(body(5)).toLowerCase(), 0);
     state.upgradeStates.set(keccak256(body(6)).toLowerCase(), 3);
     state.upgradeStates.set(keccak256(body(7)).toLowerCase(), 0);
+    state.upgradeStates.set(keccak256(body(8)).toLowerCase(), 0);
     const id = toHex(proposalIdOf("several upgrades"));
-    // Upgrade `k`, the execution's message `index`, whose log is the transaction's `log`th.
-    const startable = (k: number, index: number, log: number) => ({
-      l2ProposalId: id,
-      executedTx: executionTx(many),
-      message: { index, of: 4 },
-      ok: true,
-      l1ProposalId: keccak256(body(k)),
-      data: {
-        l2BatchNumber: "0x1f4",
-        l2MessageIndex: numberToHex(logProofFor(log).id),
-        l2TxNumberInBatch: "0x3",
-        proof: logProofFor(log).proof,
-        proposal: body(k),
-      },
-    });
+    // Four upgrade messages: the withdrawal is not counted.
+    const startable = startableOf(many, 4);
 
     const { era } = upstream([...scenario(), many]);
     const indexed = await notStartedUpgrades();
-    // Upgrade 5 once, upgrade 7; not upgrade 6. The other upgrades of the scenario stay listed.
+    // Upgrade 5 once, upgrade 7; not upgrade 6, nor the withdrawal. The other upgrades of the
+    // scenario stay listed.
     expect(indexed.filter((u) => u.l2ProposalId === id)).toEqual([
       startable(5, 0, 1),
-      startable(7, 2, 3),
+      startable(7, 2, 4),
     ]);
     expect(indexed.filter((u) => u.ok).map((u) => u.ok && u.l1ProposalId)).toEqual([
       keccak256(body(1)),
@@ -626,14 +636,14 @@ describe("the flows on the index", () => {
     const proofs = era.calls
       .filter((c) => c.method === "zks_getL2ToL1LogProof" && c.params[0] === executionTx(many))
       .map((c) => c.params[1]);
-    expect(proofs.sort()).toEqual([1, 3]);
+    expect(proofs.sort()).toEqual([1, 4]);
 
     // The same on the on-demand path.
     settings(UNPINNED);
     upstream([...scenario(), many]);
     expect(await notStartedUpgrades()).toEqual(indexed);
 
-    // And an L1 upgrade from the execution's third message finds its L2 proposal without the batch.
+    // And an L1 upgrade from the execution's fourth message finds its L2 proposal without the batch.
     settings(MAINNET);
     upstream([...scenario(), many]);
     const created = Number(timeOf(many.executed as bigint) + 2n * DAY);
@@ -644,6 +654,102 @@ describe("the flows on the index", () => {
       proposalId: proposalIdOf("several upgrades").toString(),
       executedTx: executionTx(many),
     });
+    // The withdrawal's body is no upgrade of the proposal's, though the execution sent it.
+    expect(
+      await findL2ProposalForUpgrade(keccak256(body(8)), created, { strategy: "legacy" })
+    ).toBeNull();
+  });
+
+  it("never list a message from another sender as an upgrade waiting to start", async () => {
+    const withdrawal = (k: number) => ({ body: body(k), sender: BASE_TOKEN });
+    const executions: EraProposal[] = [
+      // Its upgrade started on L1, then a withdrawal: nothing waits.
+      {
+        governor: P,
+        description: "started, and a withdrawal",
+        created: START_FROM - 500_000n,
+        executed: START_FROM + 410n,
+        state: 7,
+        messages: [body(9), withdrawal(10)],
+      },
+      // A withdrawal only, in a batch and not in one yet: no upgrade, never "not in a batch yet".
+      {
+        governor: P,
+        description: "a withdrawal only",
+        created: START_FROM - 400_000n,
+        executed: START_FROM + 420n,
+        state: 7,
+        messages: [withdrawal(10)],
+      },
+      {
+        governor: P,
+        description: "a withdrawal only, not in a batch yet",
+        created: HEAD - 700n,
+        executed: HEAD - 60n,
+        state: 7,
+        messages: [withdrawal(11)],
+        l1Batch: null,
+      },
+    ];
+    state.upgradeStates.set(keccak256(body(9)).toLowerCase(), 3);
+    state.upgradeStates.set(keccak256(body(10)).toLowerCase(), 0);
+    state.upgradeStates.set(keccak256(body(11)).toLowerCase(), 0);
+    const [, only, pending] = executions as [EraProposal, EraProposal, EraProposal];
+    const noUpgrade = (p: EraProposal) => ({
+      l2ProposalId: toHex(proposalIdOf(p.description)),
+      executedTx: executionTx(p),
+      message: null,
+      ok: false,
+      error: "No L2 → L1 message from the protocol governor's timelock in the execution",
+    });
+    const theirs = (items: { l2ProposalId: string }[]) =>
+      items.filter((u) =>
+        executions.some((p) => u.l2ProposalId === toHex(proposalIdOf(p.description)))
+      );
+
+    upstream([...scenario(), ...executions]);
+    const indexed = await notStartedUpgrades();
+    // Nothing for the started one.
+    expect(theirs(indexed)).toEqual([noUpgrade(only), noUpgrade(pending)]);
+
+    settings(UNPINNED);
+    upstream([...scenario(), ...executions]);
+    expect(await notStartedUpgrades()).toEqual(indexed);
+  });
+
+  it("prove a message by its place among the messages when the receipt lists no L2 → L1 log", async () => {
+    // A withdrawal, then upgrades 12 and 13, on an Era RPC that leaves the receipt's L2 → L1 logs
+    // out: each sendToL1 made one log, in order, so upgrade 12's is the second, 13's the third.
+    const bare: EraProposal = {
+      governor: P,
+      description: "no L2 → L1 logs listed",
+      created: START_FROM - 500_000n,
+      executed: START_FROM + 430n,
+      state: 7,
+      messages: [{ body: body(14), sender: BASE_TOKEN }, body(12), body(13)],
+      listsL2ToL1Logs: false,
+    };
+    for (const k of [12, 13, 14]) state.upgradeStates.set(keccak256(body(k)).toLowerCase(), 0);
+    const startable = startableOf(bare, 2);
+
+    const { era } = upstream([...scenario(), bare]);
+    const listed = await notStartedUpgrades();
+    expect(listed.filter((u) => u.executedTx === executionTx(bare))).toEqual([
+      startable(12, 0, 1),
+      startable(13, 1, 2),
+    ]);
+    const proofs = era.calls
+      .filter((c) => c.method === "zks_getL2ToL1LogProof" && c.params[0] === executionTx(bare))
+      .map((c) => c.params[1]);
+    expect(proofs.sort()).toEqual([1, 2]);
+
+    // A single message on such an RPC: log 0, as before the receipt's logs were read.
+    const single: EraProposal = { ...bare, messages: [body(12)] };
+    settings(MAINNET);
+    upstream([...scenario(), single]);
+    expect(
+      (await notStartedUpgrades()).filter((u) => u.executedTx === executionTx(single))
+    ).toEqual([startableOf(single, 1)(12, 0, 0)]);
   });
 
   it("look further back when the page asks, by the index and by the timestamp search alike", async () => {

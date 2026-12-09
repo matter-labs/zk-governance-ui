@@ -24,6 +24,8 @@ const handler = "0x0000000000000000000000000000000000000002" as const;
 const txHash = `0x${"ab".repeat(32)}` as Hex;
 const proposal = { calls: [], executor: governor, salt: `0x${"cd".repeat(32)}` as Hex };
 const id = upgradeProposalId(proposal);
+// The handler's L2_PROTOCOL_GOVERNOR: the one sender whose messages startUpgrade proves.
+const sender = async () => governor;
 vi.mock("@/.server/logs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/.server/logs")>()),
   findBlockByTimestamp: async () => 100n,
@@ -52,16 +54,22 @@ vi.mock("@/.server/rpc", () => ({
     l2Governors: { protocol: governor },
   }),
   l2: async () => client,
-  l1: { getTransaction: async () => ({ to: handler, input: state.input }) },
+  l1: {
+    getTransaction: async () => ({ to: handler, input: state.input }),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName !== "L2_PROTOCOL_GOVERNOR") throw new Error(`unexpected ${functionName}`);
+      return governor;
+    },
+  },
 }));
-function messageLog(body: Hex = "0x1234") {
+function messageLog(body: Hex = "0x1234", from: Hex = governor) {
   return {
     address: L1_MESSENGER,
     transactionHash: txHash,
     topics: encodeEventTopics({
       abi: l1MessengerEventAbi,
       eventName: "L1MessageSent",
-      args: { _sender: governor, _hash: id },
+      args: { _sender: from, _hash: id },
     }),
     data: encodeAbiParameters([{ type: "bytes" }], [body]),
   };
@@ -108,7 +116,7 @@ it("uses only a startUpgrade batch whose proposal recomputes to the requested id
   ).toBeNull();
 });
 it("finds the matching message and governor execution within the exact batch", async () => {
-  expect(await findL2ProposalInBatch(client, id, governor, 12)).toEqual({
+  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toEqual({
     governor,
     proposalId: "42",
     executedTx: txHash,
@@ -119,13 +127,23 @@ it("finds the matching message and governor execution within the exact batch", a
 });
 it("rejects a matching indexed hash with a different message body", async () => {
   state.logs = [messageLog()];
-  expect(await findL2ProposalInBatch(client, id, governor, 12)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
 });
 it("rejects a receipt outside the batch and a different executing governor", async () => {
   (state.receipt as any).blockNumber = 102n;
-  expect(await findL2ProposalInBatch(client, id, governor, 12)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
   (state.receipt as any).blockNumber = 100n;
-  expect(await findL2ProposalInBatch(client, id, handler, 12)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, handler, 12, sender)).toBeNull();
+});
+it("rejects the same body sent to L1 by another sender than the upgrade's", async () => {
+  const { encodeUpgradeProposal } = await import("@/common/proposal");
+  // A governor execution whose message comes from another contract: not what startUpgrade proved.
+  const other = messageLog(encodeUpgradeProposal(proposal), handler);
+  state.logs = [other];
+  (state.receipt as { logs: unknown[] }).logs[0] = other;
+  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
+  // Nor on the discovery path, where it was the only execution.
+  expect(await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash })).toBeNull();
 });
 it("uses the previous discovery path when the batch RPC is unsupported", async () => {
   state.unsupported = true;

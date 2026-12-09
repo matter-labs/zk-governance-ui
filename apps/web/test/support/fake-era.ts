@@ -65,18 +65,27 @@ export type EraProposal = {
   canceled?: bigint;
   /** For an execution: the L2 → L1 message body, and its L1 batch (null: not in one yet). */
   message?: Hex;
-  /** Or several messages, sent in this order (after `message`, when both are given). */
-  messages?: Hex[];
+  /**
+   * Or several messages, sent in this order (after `message`, when both are given): a body, sent
+   * by the governor's timelock, or a body and another sender.
+   */
+  messages?: (Hex | { body: Hex; sender: Address })[];
   /** L2 → L1 logs the execution makes before its messages (not from L1Messenger.sendToL1). */
   otherL2ToL1Logs?: number;
+  /** False: the receipt lists no L2 → L1 log (an RPC that leaves them out). */
+  listsL2ToL1Logs?: false;
   l1Batch?: bigint | null;
 };
 
+// What sends a protocol proposal's messages on Era: its governor's timelock, the handler's
+// L2_PROTOCOL_GOVERNOR.
+export const TIMELOCK: Address = "0x0000000000000000000000000000000000000d01";
+
 /** The messages `p`'s execution sends, in order. */
-export const messagesOf = (p: EraProposal): Hex[] => [
-  ...(p.message ? [p.message] : []),
-  ...(p.messages ?? []),
-];
+export const messagesOf = (p: EraProposal): { body: Hex; sender: Address }[] =>
+  [...(p.message ? [p.message] : []), ...(p.messages ?? [])].map((m) =>
+    typeof m === "string" ? { body: m, sender: TIMELOCK } : m
+  );
 
 /** What zks_getL2ToL1LogProof answers for the execution's `index`th L2 → L1 log. */
 export const logProofFor = (index: number) => ({
@@ -260,7 +269,7 @@ export function fakeEra(proposals: EraProposal[], options: Partial<FakeChainOpti
         0
       ),
     ];
-    for (const message of messagesOf(p)) {
+    for (const { body, sender } of messagesOf(p)) {
       logs.push(
         raw(
           {
@@ -268,9 +277,9 @@ export function fakeEra(proposals: EraProposal[], options: Partial<FakeChainOpti
             topics: encodeEventTopics({
               abi: l1MessengerEventAbi,
               eventName: "L1MessageSent",
-              args: { _sender: p.governor, _hash: keccak256(message) },
+              args: { _sender: sender, _hash: keccak256(body) },
             }) as Hex[],
-            data: encodeAbiParameters([{ type: "bytes" }], [message]),
+            data: encodeAbiParameters([{ type: "bytes" }], [body]),
           },
           logs.length
         )
@@ -284,10 +293,10 @@ export function fakeEra(proposals: EraProposal[], options: Partial<FakeChainOpti
         key: pad(numberToHex(i + 1), { size: 32 }),
         value: pad("0x77", { size: 32 }),
       })),
-      ...messagesOf(p).map((message) => ({
+      ...messagesOf(p).map(({ body, sender }) => ({
         sender: L1_MESSENGER,
-        key: pad(p.governor.toLowerCase() as Hex, { size: 32 }),
-        value: keccak256(message),
+        key: pad(sender.toLowerCase() as Hex, { size: 32 }),
+        value: keccak256(body),
       })),
     ].map((log, index) => ({
       ...log,
@@ -319,7 +328,7 @@ export function fakeEra(proposals: EraProposal[], options: Partial<FakeChainOpti
       type: "0x2",
       l1BatchNumber: batch === null ? null : numberToHex(batch),
       l1BatchTxIndex: batch === null ? null : "0x3",
-      l2ToL1Logs: l2ToL1,
+      l2ToL1Logs: p.listsL2ToL1Logs === false ? [] : l2ToL1,
     };
   }
 

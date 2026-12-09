@@ -27,12 +27,16 @@ export function upgradeBatch(data: Hex, id: Hex): number | null {
   }
 }
 
-/** Correlate a message and governor execution within the exact batch referenced by L1. */
+/**
+ * Correlate a message and governor execution within the exact batch referenced by L1. Only a
+ * message from `sender` (the handler's L2_PROTOCOL_GOVERNOR, read when a body matches) counts.
+ */
 export async function findL2ProposalInBatch(
   client: PublicClient,
   id: Hex,
   governor: Address,
-  batch: number
+  batch: number,
+  sender: () => Promise<Address>
 ) {
   const range = await getL1BatchBlockRange(client as Parameters<typeof getL1BatchBlockRange>[0], {
     l1BatchNumber: batch,
@@ -44,7 +48,7 @@ export async function findL2ProposalInBatch(
     client,
     {
       address: L1_MESSENGER,
-      // The sender may be the governor's timelock; bind the governor using its execution event.
+      // The sender is the governor's timelock; bind the governor using its execution event.
       topics: [topicOf(l1MessengerEventAbi, "L1MessageSent"), null, id],
     },
     from,
@@ -63,6 +67,8 @@ export async function findL2ProposalInBatch(
       !message.transactionHash
     )
       continue;
+    // Another contract's sendToL1 of the same body is not the message startUpgrade proved.
+    if (!isAddressEqual(decoded.args._sender, await sender())) continue;
     const receipt = await client.getTransactionReceipt({ hash: message.transactionHash });
     if (receipt.status !== "success" || receipt.blockNumber < from || receipt.blockNumber > to)
       continue;
