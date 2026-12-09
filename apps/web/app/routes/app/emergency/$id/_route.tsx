@@ -15,7 +15,12 @@ import { parseId } from "@/.server/params";
 import { suppliedSignatures } from "@/.server/request";
 import { simulate } from "@/.server/signatures";
 import { emergencyExecution } from "@/common/execution";
-import { type PayloadCheck, checkEmergencyPayload, decodeCall } from "@/common/proposal";
+import {
+  type PayloadCheck,
+  checkEmergencyPayload,
+  checkForPage,
+  decodeCall,
+} from "@/common/proposal";
 import { isSimulatorFile, simulatorCalls } from "@/common/simulator";
 import { UPGRADE_STATES } from "@/common/upgrade-states";
 import { Hash, TxLink } from "@/components/hex";
@@ -196,7 +201,16 @@ export default function EmergencyPage() {
                 <HeldDetail held={held} refresh={refresh} />
               ) : (
                 <Suspense fallback={reading}>
-                  <Await resolve={detail}>{(d) => <Detail detail={d} />}</Await>
+                  <Await resolve={detail}>
+                    {(d) => (
+                      // The single-file build keeps this page mounted when only the id changes:
+                      // another id or board starts it over, with nothing checked or loaded.
+                      <Detail
+                        key={`${d.id}:${d.governance.emergencyUpgradeBoard.address}`}
+                        detail={d}
+                      />
+                    )}
+                  </Await>
                 </Suspense>
               )
             }
@@ -314,14 +328,20 @@ function Detail({ detail: d }: { detail: SerializeFrom<EmergencyOverview> }) {
   // The governance this upgrade was read with: the page never waits on the root status for it.
   const board = d.governance.emergencyUpgradeBoard.address;
   const executed = d.state === UPGRADE_STATES.Done;
-  const [check, setCheck] = useState<PayloadCheck | null>(null);
+  const [loaded, setLoaded] = useState<PayloadCheck | null>(null);
+  // What the page shows and acts on (the green line, both warnings, the execution): a pass only
+  // while the payload hashes to the id and board on screen, re-derived from them on every change.
+  const check = useMemo(
+    () => checkForPage(loaded, d.id as Hex, board as Hex),
+    [loaded, d.id, board]
+  );
   // Whether the payload kept in this browser was read: no warning before it is (it may match).
   const [restored, setRestored] = useState(false);
 
   useEffect(() => {
     if (executed) return;
     const stored = loadPayload(d.id);
-    if (stored) setCheck(checkEmergencyPayload(stored, d.id as Hex, board as Hex));
+    if (stored) setLoaded(checkEmergencyPayload(stored, d.id as Hex, board as Hex));
     setRestored(true);
   }, [d.id, board, executed]);
   const toPayload = () => {
@@ -432,7 +452,7 @@ function Detail({ detail: d }: { detail: SerializeFrom<EmergencyOverview> }) {
               network={d.governance.network.name}
               handler={d.governance.upgradeHandler}
               check={check}
-              onCheck={setCheck}
+              onCheck={setLoaded}
             />
           </Section>
         </div>
