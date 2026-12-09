@@ -66,7 +66,12 @@ export const startableContent = (items: readonly NotStartedUpgrade[]) =>
   items.map((item) =>
     item.ok
       ? { id: item.l2ProposalId, tx: item.executedTx, l1: item.l1ProposalId }
-      : { id: item.l2ProposalId, tx: item.executedTx, error: item.error }
+      : {
+          id: item.l2ProposalId,
+          tx: item.executedTx,
+          message: item.message?.index ?? null,
+          error: item.error,
+        }
   );
 
 /**

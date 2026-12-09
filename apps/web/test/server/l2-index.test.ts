@@ -7,7 +7,15 @@ import { eraPass } from "@/.server/sync/era";
 import { l2ChainHead, l2HistoryLane, resetRpcClients } from "@/.server/rpc";
 import { currentRev } from "@/.server/sync/revs";
 import { l2GovernorAbi } from "@/common/abis";
-import { type Address, type Hex, encodeEventTopics, keccak256, toEventSelector, toHex } from "viem";
+import {
+  type Address,
+  type Hex,
+  encodeEventTopics,
+  keccak256,
+  numberToHex,
+  toEventSelector,
+  toHex,
+} from "viem";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ChainLog, blockHash, fakeChain, rawLog } from "../support/fake-chain";
 import {
@@ -21,6 +29,7 @@ import {
   executionTx,
   fakeEra,
   firstBlockAt,
+  logProofFor,
   proposalIdOf,
   timeOf,
 } from "../support/fake-era";
@@ -541,6 +550,7 @@ describe("the flows on the index", () => {
       {
         l2ProposalId: toHex(proposalIdOf("upgrade one")),
         executedTx: executionTx(one),
+        message: { index: 0, of: 1 },
         ok: true,
         l1ProposalId: keccak256(body(1)),
         data: {
@@ -554,16 +564,86 @@ describe("the flows on the index", () => {
       {
         l2ProposalId: toHex(proposalIdOf("no message")),
         executedTx: expect.any(String),
+        message: null,
         ok: false,
         error: "No L2 → L1 message in the execution",
       },
       {
         l2ProposalId: pendingId,
         executedTx: expect.any(String),
+        message: null,
         ok: false,
         error: "Not included in an L1 batch yet",
       },
     ]);
+  });
+
+  it("list each upgrade an execution sends to L1, each with the proof of its own L2 → L1 log", async () => {
+    // One execution: an L2 → L1 log of another kind, then four messages: upgrades 5, 6 (started
+    // on L1), 7, and 5 again.
+    const many: EraProposal = {
+      governor: P,
+      description: "several upgrades",
+      created: START_FROM - 500_000n,
+      executed: START_FROM + 400n,
+      state: 7,
+      messages: [body(5), body(6), body(7), body(5)],
+      otherL2ToL1Logs: 1,
+    };
+    state.upgradeStates.set(keccak256(body(5)).toLowerCase(), 0);
+    state.upgradeStates.set(keccak256(body(6)).toLowerCase(), 3);
+    state.upgradeStates.set(keccak256(body(7)).toLowerCase(), 0);
+    const id = toHex(proposalIdOf("several upgrades"));
+    // Upgrade `k`, the execution's message `index`, whose log is the transaction's `log`th.
+    const startable = (k: number, index: number, log: number) => ({
+      l2ProposalId: id,
+      executedTx: executionTx(many),
+      message: { index, of: 4 },
+      ok: true,
+      l1ProposalId: keccak256(body(k)),
+      data: {
+        l2BatchNumber: "0x1f4",
+        l2MessageIndex: numberToHex(logProofFor(log).id),
+        l2TxNumberInBatch: "0x3",
+        proof: logProofFor(log).proof,
+        proposal: body(k),
+      },
+    });
+
+    const { era } = upstream([...scenario(), many]);
+    const indexed = await notStartedUpgrades();
+    // Upgrade 5 once, upgrade 7; not upgrade 6. The other upgrades of the scenario stay listed.
+    expect(indexed.filter((u) => u.l2ProposalId === id)).toEqual([
+      startable(5, 0, 1),
+      startable(7, 2, 3),
+    ]);
+    expect(indexed.filter((u) => u.ok).map((u) => u.ok && u.l1ProposalId)).toEqual([
+      keccak256(body(1)),
+      keccak256(body(5)),
+      keccak256(body(7)),
+    ]);
+    // Each proof is asked for by its own log's index in the transaction.
+    const proofs = era.calls
+      .filter((c) => c.method === "zks_getL2ToL1LogProof" && c.params[0] === executionTx(many))
+      .map((c) => c.params[1]);
+    expect(proofs.sort()).toEqual([1, 3]);
+
+    // The same on the on-demand path.
+    settings(UNPINNED);
+    upstream([...scenario(), many]);
+    expect(await notStartedUpgrades()).toEqual(indexed);
+
+    // And an L1 upgrade from the execution's third message finds its L2 proposal without the batch.
+    settings(MAINNET);
+    upstream([...scenario(), many]);
+    const created = Number(timeOf(many.executed as bigint) + 2n * DAY);
+    expect(
+      await findL2ProposalForUpgrade(keccak256(body(7)), created, { strategy: "legacy" })
+    ).toMatchObject({
+      governor: P,
+      proposalId: proposalIdOf("several upgrades").toString(),
+      executedTx: executionTx(many),
+    });
   });
 
   it("look further back when the page asks, by the index and by the timestamp search alike", async () => {

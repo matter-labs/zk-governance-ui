@@ -411,8 +411,9 @@ async function matchL2ProposalForUpgrade(
         ? await executedFromIndex(governor, at, created - DISCOVERY_WINDOW, created)
         : await windowLogs(client, governor, created);
       for (const { log, final } of logs) {
-        const message = await l1MessageOf(client, log.transactionHash as Hex, final);
-        if (message && keccak256(message.body) === l1Id) {
+        // An execution may send several messages: any of them can be this upgrade.
+        const { messages } = await l1MessagesOf(client, log.transactionHash as Hex, final);
+        if (messages.some((m) => keccak256(m.body) === l1Id)) {
           const { args } = decodeEventLog({
             abi: l2GovernorAbi,
             eventName: "ProposalExecuted",
@@ -445,29 +446,57 @@ async function windowLogs(client: PublicClient, governor: Address, created: bigi
 }
 
 /** Kept for good only when the execution is final: its receipt never changes. */
-function l1MessageOf(client: PublicClient, txHash: Hex, final = false) {
+function l1MessagesOf(client: PublicClient, txHash: Hex, final = false) {
   return final
-    ? cached(`l2-message:${txHash.toLowerCase()}`, FOREVER, () => readL1Message(client, txHash))
-    : readL1Message(client, txHash);
+    ? cached(`l2-messages:${txHash.toLowerCase()}`, FOREVER, () => readL1Messages(client, txHash))
+    : readL1Messages(client, txHash);
 }
 
-async function readL1Message(client: PublicClient, txHash: Hex) {
+/** An L2 → L1 log as Era's receipts list them (zksync formatters on the L2 client). */
+type EraL2ToL1Log = { sender: Address; key: Hex; value: Hex };
+
+/**
+ * Every message the transaction sent to L1, in order. `logIndex` is the message's place among the
+ * transaction's L2 → L1 logs, the index zks_getL2ToL1LogProof takes (null when the receipt does
+ * not list its log). L1Messenger.sendToL1 makes one log per message: from the messenger, keyed by
+ * the message's sender, valued by its hash.
+ */
+async function readL1Messages(client: PublicClient, txHash: Hex) {
   const receipt = await client.getTransactionReceipt({ hash: txHash });
-  const log = receipt.logs.find(
-    (l) =>
-      isAddressEqual(l.address, L1_MESSENGER) &&
-      l.topics[0] === topicOf(l1MessengerEventAbi, "L1MessageSent")
-  );
-  if (!log) return null;
-  const { args } = decodeEventLog({ abi: l1MessengerEventAbi, data: log.data, topics: log.topics });
-  return { body: args._message, receipt };
+  const l2ToL1Logs = (receipt as { l2ToL1Logs?: readonly EraL2ToL1Log[] }).l2ToL1Logs ?? [];
+  const taken = new Set<number>();
+  const messages = receipt.logs
+    .filter(
+      (l) =>
+        isAddressEqual(l.address, L1_MESSENGER) &&
+        l.topics[0] === topicOf(l1MessengerEventAbi, "L1MessageSent")
+    )
+    .map((log) => {
+      const { args } = decodeEventLog({
+        abi: l1MessengerEventAbi,
+        data: log.data,
+        topics: log.topics,
+      });
+      const hash = keccak256(args._message);
+      // The same message sent twice has two logs: each message takes the first one left.
+      const index = l2ToL1Logs.findIndex(
+        (l, i) =>
+          !taken.has(i) &&
+          isAddressEqual(l.sender, L1_MESSENGER) &&
+          l.value.toLowerCase() === hash.toLowerCase() &&
+          BigInt(l.key) === BigInt(args._sender)
+      );
+      if (index >= 0) taken.add(index);
+      return { body: args._message, logIndex: index >= 0 ? index : null };
+    });
+  return { messages, receipt };
 }
 
 // Kept once Era has it (it never changes once the batch is sealed), not while it is missing.
 // Never rejects.
-function logProofOf(client: PublicClient, txHash: Hex) {
-  return cachedUntil(`l2-log-proof:${txHash.toLowerCase()}`, async () => {
-    const proof = await getLogProof(client as never, { txHash, index: 0 }).catch(() => null);
+function logProofOf(client: PublicClient, txHash: Hex, index: number) {
+  return cachedUntil(`l2-log-proof:${txHash.toLowerCase()}:${index}`, async () => {
+    const proof = await getLogProof(client as never, { txHash, index }).catch(() => null);
     return { value: proof, ttlMs: proof ? FOREVER : 0 };
   });
 }
@@ -475,6 +504,11 @@ function logProofOf(client: PublicClient, txHash: Hex) {
 export type NotStartedUpgrade = {
   l2ProposalId: Hex;
   executedTx: Hex;
+  /**
+   * Which of the execution's L2 → L1 messages this is (from 0), of how many: an execution may
+   * send several, each its own upgrade. Null for what holds for the whole execution.
+   */
+  message: { index: number; of: number } | null;
 } & (
   | {
       ok: true;
@@ -526,7 +560,7 @@ async function readNotStarted(
         final: false,
       }));
   const results = await Promise.all(
-    logs.map(async ({ log, final }): Promise<NotStartedUpgrade | null> => {
+    logs.map(async ({ log, final }): Promise<NotStartedUpgrade[]> => {
       const { args } = decodeEventLog({
         abi: l2GovernorAbi,
         eventName: "ProposalExecuted",
@@ -535,56 +569,83 @@ async function readNotStarted(
       });
       const l2ProposalId = numberToHex(args.proposalId);
       const executedTx = log.transactionHash as Hex;
-      const message = await l1MessageOf(client, executedTx, final);
-      if (!message)
-        return {
-          l2ProposalId,
-          executedTx,
-          ok: false,
-          error: "No L2 → L1 message in the execution",
-        };
-      const l1ProposalId = keccak256(message.body);
+      const { messages, receipt: read } = await l1MessagesOf(client, executedTx, final);
+      if (messages.length === 0)
+        return [
+          {
+            l2ProposalId,
+            executedTx,
+            message: null,
+            ok: false,
+            error: "No L2 → L1 message in the execution",
+          },
+        ];
       // At the L1 head requests read now (not asking the node), or 'latest' when none is known.
       const head = await (servedHead() ?? Promise.resolve(null)).catch(() => null);
-      const state = await l1.readContract({
-        address: net.upgradeHandler,
-        abi: upgradeHandlerAbi,
-        functionName: "upgradeState",
-        args: [l1ProposalId],
-        ...(head && !net.isDevNode ? { blockNumber: head.number } : {}),
-      });
-      if (state !== 0) return null;
+      // Each message is its own upgrade; one sent twice is listed once.
+      const unique = messages
+        .map((m, index) => ({ ...m, index, l1ProposalId: keccak256(m.body) }))
+        .filter((m, i, all) => all.findIndex((n) => n.l1ProposalId === m.l1ProposalId) === i);
+      const states = await Promise.all(
+        unique.map((m) =>
+          l1.readContract({
+            address: net.upgradeHandler,
+            abi: upgradeHandlerAbi,
+            functionName: "upgradeState",
+            args: [m.l1ProposalId],
+            ...(head && !net.isDevNode ? { blockNumber: head.number } : {}),
+          })
+        )
+      );
+      const waiting = unique.filter((_, i) => states[i] === 0);
+      if (waiting.length === 0) return [];
       // Era receipts carry batch fields (zksync formatters on the L2 client).
-      const receipt = message.receipt as typeof message.receipt & {
+      const receipt = read as typeof read & {
         l1BatchNumber: bigint | null;
         l1BatchTxIndex: bigint | null;
       };
-      if (receipt.l1BatchNumber === null) {
-        return { l2ProposalId, executedTx, ok: false, error: "Not included in an L1 batch yet" };
-      }
-      const proof = await logProofOf(client, executedTx);
-      if (!proof)
-        return {
-          l2ProposalId,
-          executedTx,
-          ok: false,
-          error: "L2 → L1 log proof not available yet",
-        };
-      return {
-        l2ProposalId,
-        executedTx,
-        ok: true,
-        l1ProposalId,
-        data: {
-          l2BatchNumber: numberToHex(receipt.l1BatchNumber),
-          l2MessageIndex: numberToHex(proof.id),
-          l2TxNumberInBatch:
-            receipt.l1BatchTxIndex !== null ? numberToHex(receipt.l1BatchTxIndex) : null,
-          proof: proof.proof,
-          proposal: message.body,
-        },
-      };
+      const l2BatchNumber = receipt.l1BatchNumber;
+      if (l2BatchNumber === null)
+        return [
+          {
+            l2ProposalId,
+            executedTx,
+            message: null,
+            ok: false,
+            error: "Not included in an L1 batch yet",
+          },
+        ];
+      return Promise.all(
+        waiting.map(async (m): Promise<NotStartedUpgrade> => {
+          const about = {
+            l2ProposalId,
+            executedTx,
+            message: { index: m.index, of: messages.length },
+          };
+          if (m.logIndex === null)
+            return {
+              ...about,
+              ok: false,
+              error: "The execution's receipt lists no L2 → L1 log for this message",
+            };
+          const proof = await logProofOf(client, executedTx, m.logIndex);
+          if (!proof) return { ...about, ok: false, error: "L2 → L1 log proof not available yet" };
+          return {
+            ...about,
+            ok: true,
+            l1ProposalId: m.l1ProposalId,
+            data: {
+              l2BatchNumber: numberToHex(l2BatchNumber),
+              l2MessageIndex: numberToHex(proof.id),
+              l2TxNumberInBatch:
+                receipt.l1BatchTxIndex !== null ? numberToHex(receipt.l1BatchTxIndex) : null,
+              proof: proof.proof,
+              proposal: m.body,
+            },
+          };
+        })
+      );
     })
   );
-  return results.filter((r): r is NotStartedUpgrade => r !== null);
+  return results.flat();
 }
