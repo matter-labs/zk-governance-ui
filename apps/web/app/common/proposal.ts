@@ -143,3 +143,20 @@ export function checkEmergencyPayload(raw: unknown, expectedId: Hex, board: Addr
   }
   return { ok: true, proposal, id, title: parsed.data.title ?? null };
 }
+
+/**
+ * A payload check as it stands on the page of `id` with `board`: a pass only while its calls and
+ * salt hash to that id with that board as executor (hashed again here, not read from the check),
+ * else null, as where nothing was checked. A failure is kept as is: it only warns.
+ */
+export function checkForPage(
+  check: PayloadCheck | null,
+  id: Hex,
+  board: Address
+): PayloadCheck | null {
+  if (!check?.ok) return check;
+  const forPage =
+    check.proposal.executor === getAddress(board) &&
+    upgradeProposalId(check.proposal).toLowerCase() === id.toLowerCase();
+  return forPage ? check : null;
+}
