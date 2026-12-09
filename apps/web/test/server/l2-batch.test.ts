@@ -1,7 +1,7 @@
 import { l1MessengerEventAbi, l2GovernorAbi, upgradeHandlerAbi } from "@/common/abis";
 import { upgradeProposalId } from "@/common/proposal";
 import { clearCache } from "@/.server/cache";
-import { findL2ProposalInBatch, upgradeBatch, L1_MESSENGER } from "@/.server/flows/l2-batch";
+import { findL2ProposalInBatch, upgradeMessagePlace, L1_MESSENGER } from "@/.server/flows/l2-batch";
 import { findL2ProposalForUpgrade } from "@/.server/flows/l2";
 import { RpcError } from "@/.server/chain/jsonrpc";
 import {
@@ -11,7 +11,7 @@ import {
   encodeAbiParameters,
   encodeEventTopics,
 } from "viem";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   logs: [] as unknown[],
   receipt: {} as unknown,
@@ -25,6 +25,7 @@ const state = vi.hoisted(() => ({
   // No state before this block: reads there fail as a pruned node's do.
   prunedBefore: null as bigint | null,
   senderReads: [] as (bigint | undefined)[],
+  devNode: true,
 }));
 const governor = "0x0000000000000000000000000000000000000001" as const;
 const handler = "0x0000000000000000000000000000000000000002" as const;
@@ -33,6 +34,8 @@ const proposal = { calls: [], executor: governor, salt: `0x${"cd".repeat(32)}` a
 const id = upgradeProposalId(proposal);
 // The handler's L2_PROTOCOL_GOVERNOR: the one sender whose messages startUpgrade proves.
 const sender = async () => governor;
+// Where the start call below put the message: batch 12, its transaction 0.
+const place = { batch: 12, tx: 0 };
 vi.mock("@/.server/logs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/.server/logs")>()),
   findBlockByTimestamp: async () => 100n,
@@ -56,7 +59,7 @@ const client = {
 } as unknown as PublicClient;
 vi.mock("@/.server/rpc", () => ({
   network: async () => ({
-    isDevNode: true,
+    isDevNode: state.devNode,
     upgradeHandler: handler,
     l2Governors: { protocol: governor },
   }),
@@ -112,6 +115,7 @@ beforeEach(async () => {
   state.senderChangedAt = null;
   state.prunedBefore = null;
   state.senderReads = [];
+  state.devNode = true;
   state.request.mockClear();
   state.scans.mockClear();
   state.input = encodeFunctionData({
@@ -135,12 +139,15 @@ beforeEach(async () => {
     ],
   };
 });
+afterEach(() => {
+  vi.useRealTimers();
+});
 it("uses only a startUpgrade batch whose proposal recomputes to the requested id", () => {
-  expect(upgradeBatch(state.input, id)).toBe(12);
-  expect(upgradeBatch(state.input, txHash)).toBeNull();
-  expect(upgradeBatch("0x", id)).toBeNull();
+  expect(upgradeMessagePlace(state.input, id)).toEqual(place);
+  expect(upgradeMessagePlace(state.input, txHash)).toBeNull();
+  expect(upgradeMessagePlace("0x", id)).toBeNull();
   expect(
-    upgradeBatch(
+    upgradeMessagePlace(
       encodeFunctionData({
         abi: upgradeHandlerAbi,
         functionName: "startUpgrade",
@@ -151,7 +158,7 @@ it("uses only a startUpgrade batch whose proposal recomputes to the requested id
   ).toBeNull();
 });
 it("finds the matching message and governor execution within the exact batch", async () => {
-  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toEqual({
+  expect(await findL2ProposalInBatch(client, id, governor, place, sender)).toEqual({
     governor,
     proposalId: "42",
     executedTx: txHash,
@@ -162,13 +169,13 @@ it("finds the matching message and governor execution within the exact batch", a
 });
 it("rejects a matching indexed hash with a different message body", async () => {
   state.logs = [messageLog()];
-  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, governor, place, sender)).toBeNull();
 });
 it("rejects a receipt outside the batch and a different executing governor", async () => {
   (state.receipt as any).blockNumber = 102n;
-  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, governor, place, sender)).toBeNull();
   (state.receipt as any).blockNumber = 100n;
-  expect(await findL2ProposalInBatch(client, id, handler, 12, sender)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, handler, place, sender)).toBeNull();
 });
 it("rejects the same body sent to L1 by another sender than the upgrade's", async () => {
   const { encodeUpgradeProposal } = await import("@/common/proposal");
@@ -176,7 +183,7 @@ it("rejects the same body sent to L1 by another sender than the upgrade's", asyn
   const other = messageLog(encodeUpgradeProposal(proposal), handler);
   state.logs = [other];
   (state.receipt as { logs: unknown[] }).logs[0] = other;
-  expect(await findL2ProposalInBatch(client, id, governor, 12, sender)).toBeNull();
+  expect(await findL2ProposalInBatch(client, id, governor, place, sender)).toBeNull();
   // Nor on the discovery path, where it was the only execution.
   expect(await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash })).toBeNull();
 });
@@ -252,4 +259,68 @@ it("takes the current sender on a node without state at the start", async () => 
     await findL2ProposalForUpgrade(id, 1000, { startedTxHash: txHash, startedBlock: 400n })
   ).toEqual({ governor, proposalId: "42", executedTx: txHash, title: null, summary: null });
   expect(state.senderReads).toEqual([399n, undefined]);
+});
+
+/** The test's execution receipt, at a place in an L1 batch as Era's receipts say. */
+function placeReceipt(batch: bigint, tx: bigint) {
+  Object.assign(state.receipt as object, { l1BatchNumber: batch, l1BatchTxIndex: tx });
+}
+const found = { governor, proposalId: "42", executedTx: txHash, title: null, summary: null };
+
+it("takes the transaction startUpgrade proved without its sender on a node without state there", async () => {
+  // Started in block 400; the handler moved L2_PROTOCOL_GOVERNOR to another timelock in block 420;
+  // the node keeps no state before block 450.
+  state.senderChangedAt = 420n;
+  state.prunedBefore = 450n;
+  placeReceipt(12n, 0n);
+  const options = { startedTxHash: txHash, startedBlock: 400n };
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toEqual(found);
+  // L1 checked the sender of the message at that place: it is not read.
+  expect(state.senderReads).toEqual([]);
+  // On the discovery path too.
+  clearCache();
+  state.unsupported = true;
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toEqual(found);
+  expect(state.senderReads).toEqual([]);
+});
+
+it("never takes a message at another place than the one startUpgrade proved", async () => {
+  // The same body from the upgrade's sender, in the batch's next transaction: not the one proven.
+  placeReceipt(12n, 1n);
+  const options = { startedTxHash: txHash, startedBlock: 400n };
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toBeNull();
+  placeReceipt(13n, 0n);
+  clearCache();
+  state.unsupported = true;
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toBeNull();
+  expect(state.senderReads).toEqual([]);
+});
+
+it("tries again later a miss on a sender guessed on a node without state at the start", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  state.devNode = false;
+  state.senderChangedAt = 420n;
+  state.prunedBefore = 450n;
+  // A receipt that does not say where it is: only the sender can tell, and here it is guessed.
+  const options = { startedTxHash: txHash, startedBlock: 400n };
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toBeNull();
+  expect(state.senderReads).toEqual([399n, undefined]);
+  // The node (or the next behind the same URL) keeps that state now.
+  state.prunedBefore = null;
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toBeNull();
+  vi.setSystemTime(Date.now() + 10 * 60_000 + 1);
+  expect(await findL2ProposalForUpgrade(id, 1000, options)).toEqual(found);
+  expect(state.senderReads).toEqual([399n, undefined, 399n]);
+  // A miss on the sender read where startUpgrade ran is an answer, kept for good.
+  state.input = encodeFunctionData({
+    abi: upgradeHandlerAbi,
+    functionName: "startUpgrade",
+    args: [12n, 0n, 0, [], { ...proposal, salt: txHash }],
+  });
+  const other = upgradeProposalId({ ...proposal, salt: txHash });
+  expect(await findL2ProposalForUpgrade(other, 1000, options)).toBeNull();
+  vi.setSystemTime(Date.now() + 365 * 24 * 60 * 60_000);
+  state.scans.mockClear();
+  expect(await findL2ProposalForUpgrade(other, 1000, options)).toBeNull();
+  expect(state.scans).not.toHaveBeenCalled();
 });

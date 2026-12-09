@@ -29,7 +29,13 @@ import {
 import { findBlockByTimestamp, getLogs } from "../logs";
 import { type L2Head, l1, l2, network, servedHead } from "../rpc";
 import { callTo, hasArchiveState, topicOf } from "./common";
-import { L1_MESSENGER, findL2ProposalInBatch, upgradeBatch } from "./l2-batch";
+import {
+  L1_MESSENGER,
+  type UpgradeMessagePlace,
+  findL2ProposalInBatch,
+  isAtPlace,
+  upgradeMessagePlace,
+} from "./l2-batch";
 
 // ZKsync Era side of governance: the protocol governor whose executed proposals start L1 upgrades.
 // Its logs come from the L2 governor log index while it is the pinned one; a governor replaced
@@ -40,6 +46,9 @@ import { L1_MESSENGER, findL2ProposalInBatch, upgradeBatch } from "./l2-batch";
 const DAY = 86_400n;
 // An upgrade's L2 execution, before its L1 creation (legacy discovery).
 const DISCOVERY_WINDOW = 21n * DAY;
+// How long a miss is kept when the upgrade's sender was guessed (the node keeps no state where
+// startUpgrade ran): as long as the node's answer that it keeps none (hasArchiveState).
+const GUESSED_MISS_MS = 10 * 60_000;
 // A proposal's state() read at an Era head is served while that head is (4 s).
 const STATE_TTL_MS = 4_000;
 
@@ -395,25 +404,28 @@ async function matchL2ProposalForUpgrade(
   if (!client || !l2Governors.protocol) return null;
   const governor = l2Governors.protocol;
   // Found once and kept; on a dev node (rewound at will, which /resources/refresh follows) for a
-  // minute, as pages read Era.
-  return cached(
-    `l2-for-upgrade:${strategy}:${l1Id}`,
-    isDevNode ? 60_000 : Number.POSITIVE_INFINITY,
-    async () => {
-      // Only a message from it can be the upgrade: read once, when a message's body matches.
-      let sender: Promise<Address> | undefined;
-      const upgradeSent = () => {
-        sender ??= senderAtStart(upgradeHandler, startedBlock);
-        return sender;
-      };
-      if (strategy === "batch" && startedTxHash) {
+  // minute, as pages read Era. A miss on a guessed sender is tried again after GUESSED_MISS_MS.
+  return cachedUntil(`l2-for-upgrade:${strategy}:${l1Id}`, async () => {
+    // Where startUpgrade's proof put the message: the transaction there is the upgrade's, its
+    // sender checked on L1. Null when the start call cannot be read (a contract other than a Safe
+    // sent it): then the sender is read instead.
+    const place = startedTxHash
+      ? await startedAt(startedTxHash, upgradeHandler, l1Id).catch(() => null)
+      : null;
+    // Only a message from it can be the upgrade: read once, when a message's body matches.
+    let sender: Promise<{ address: Address; exact: boolean }> | undefined;
+    let guessed = false;
+    const upgradeSent = async () => {
+      sender ??= senderAtStart(upgradeHandler, startedBlock);
+      const { address, exact } = await sender;
+      if (!exact) guessed = true;
+      return address;
+    };
+    const value = await (async () => {
+      if (strategy === "batch" && place) {
         try {
-          const call = await callTo(startedTxHash, upgradeHandler);
-          const batch = call ? upgradeBatch(call.data, l1Id) : null;
-          if (batch !== null) {
-            const match = await findL2ProposalInBatch(client, l1Id, governor, batch, upgradeSent);
-            if (match) return match;
-          }
+          const match = await findL2ProposalInBatch(client, l1Id, governor, place, upgradeSent);
+          if (match) return match;
         } catch {
           // Unsupported RPC methods or unavailable batch history retain the existing discovery path.
         }
@@ -428,27 +440,43 @@ async function matchL2ProposalForUpgrade(
       for (const { log, final } of logs) {
         // An execution may send several messages: any of them from the upgrade's sender can be
         // this upgrade.
-        const { messages } = await l1MessagesOf(client, log.transactionHash as Hex, final);
+        const { messages, receipt } = await l1MessagesOf(client, log.transactionHash as Hex, final);
         const bodies = messages.filter((m) => keccak256(m.body) === l1Id);
         if (bodies.length === 0) continue;
-        const from = await upgradeSent();
-        if (bodies.some((m) => isAddressEqual(m.sender, from))) {
-          const { args } = decodeEventLog({
-            abi: l2GovernorAbi,
-            eventName: "ProposalExecuted",
-            data: log.data,
-            topics: log.topics,
-          });
-          return {
-            governor,
-            proposalId: args.proposalId.toString(),
-            executedTx: log.transactionHash as Hex,
-          };
+        // The transaction startUpgrade proved, or else one with a message from its sender.
+        const proven = place ? isAtPlace(receipt, place) : null;
+        if (proven === false) continue;
+        if (proven === null) {
+          const from = await upgradeSent();
+          if (!bodies.some((m) => isAddressEqual(m.sender, from))) continue;
         }
+        const { args } = decodeEventLog({
+          abi: l2GovernorAbi,
+          eventName: "ProposalExecuted",
+          data: log.data,
+          topics: log.topics,
+        });
+        return {
+          governor,
+          proposalId: args.proposalId.toString(),
+          executedTx: log.transactionHash as Hex,
+        };
       }
       return null;
-    }
-  );
+    })();
+    const ttlMs = isDevNode ? 60_000 : value === null && guessed ? GUESSED_MISS_MS : FOREVER;
+    return { value, ttlMs };
+  });
+}
+
+/** Where the start call put the upgrade's message (see upgradeMessagePlace). */
+async function startedAt(
+  txHash: Hex,
+  handler: Address,
+  l1Id: Hex
+): Promise<UpgradeMessagePlace | null> {
+  const call = await callTo(txHash, handler);
+  return call ? upgradeMessagePlace(call.data, l1Id) : null;
 }
 
 async function windowLogs(client: PublicClient, governor: Address, created: bigint) {
@@ -480,16 +508,21 @@ function upgradeSender(handler: Address, at: { blockNumber?: bigint } = {}) {
 /**
  * The sender startUpgrade checked when it ran in block `startedBlock`: L2_PROTOCOL_GOVERNOR in the
  * state before that block (a handler upgrade may change it later). Without the block, or on a node
- * that keeps no state there, the current one. Rejects when the node gives no answer.
+ * that keeps no state there, the current one, a guess (`exact` false). Rejects when the node gives
+ * no answer.
  */
-async function senderAtStart(handler: Address, startedBlock?: bigint): Promise<Address> {
-  if (startedBlock === undefined || startedBlock <= 0n) return upgradeSender(handler);
+async function senderAtStart(
+  handler: Address,
+  startedBlock?: bigint
+): Promise<{ address: Address; exact: boolean }> {
+  const current = async () => ({ address: await upgradeSender(handler), exact: false });
+  if (startedBlock === undefined || startedBlock <= 0n) return current();
   const before = startedBlock - 1n;
   try {
-    return await upgradeSender(handler, { blockNumber: before });
+    return { address: await upgradeSender(handler, { blockNumber: before }), exact: true };
   } catch (error) {
     if (await hasArchiveState(handler, before)) throw error;
-    return upgradeSender(handler);
+    return current();
   }
 }
 

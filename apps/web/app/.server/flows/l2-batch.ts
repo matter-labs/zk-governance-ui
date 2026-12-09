@@ -15,31 +15,54 @@ import { topicOf } from "./common";
 
 export const L1_MESSENGER: Address = "0x0000000000000000000000000000000000008008";
 
-export function upgradeBatch(data: Hex, id: Hex): number | null {
+/**
+ * Where startUpgrade's proof put the upgrade's message: its L2 batch and its transaction's place in
+ * that batch (both in the leaf L1 checked).
+ */
+export type UpgradeMessagePlace = { batch: number; tx: number };
+
+/** The place a startUpgrade call proved; null for any other call, or one for another proposal. */
+export function upgradeMessagePlace(data: Hex, id: Hex): UpgradeMessagePlace | null {
   try {
     const decoded = decodeFunctionData({ abi: upgradeHandlerAbi, data });
     if (decoded.functionName !== "startUpgrade") return null;
     if (upgradeProposalId(fromAbi(decoded.args[4])).toLowerCase() !== id.toLowerCase()) return null;
     const batch = decoded.args[0];
-    return batch > 0n && batch <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(batch) : null;
+    if (batch <= 0n || batch > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return { batch: Number(batch), tx: decoded.args[2] };
   } catch {
     return null;
   }
 }
 
 /**
- * Correlate a message and governor execution within the exact batch referenced by L1. Only a
- * message from `sender` (the handler's L2_PROTOCOL_GOVERNOR, read when a body matches) counts.
+ * Whether `receipt` is the transaction at `place`, the one startUpgrade proved a message of: then
+ * that message's sender was checked on L1, whatever L2_PROTOCOL_GOVERNOR has become since. Null when
+ * the receipt does not say where it is (Era's l1BatchNumber and l1BatchTxIndex).
+ */
+export function isAtPlace(receipt: unknown, place: UpgradeMessagePlace): boolean | null {
+  const { l1BatchNumber, l1BatchTxIndex } = receipt as {
+    l1BatchNumber?: bigint | null;
+    l1BatchTxIndex?: bigint | null;
+  };
+  if (typeof l1BatchNumber !== "bigint" || typeof l1BatchTxIndex !== "bigint") return null;
+  return l1BatchNumber === BigInt(place.batch) && l1BatchTxIndex === BigInt(place.tx);
+}
+
+/**
+ * Correlate a message and governor execution within the exact batch referenced by L1: the message
+ * of the transaction at `place`. When a receipt does not say where it is, only a message from
+ * `sender` (the handler's L2_PROTOCOL_GOVERNOR when startUpgrade ran, read then) counts.
  */
 export async function findL2ProposalInBatch(
   client: PublicClient,
   id: Hex,
   governor: Address,
-  batch: number,
+  place: UpgradeMessagePlace,
   sender: () => Promise<Address>
 ) {
   const range = await getL1BatchBlockRange(client as Parameters<typeof getL1BatchBlockRange>[0], {
-    l1BatchNumber: batch,
+    l1BatchNumber: place.batch,
   });
   if (!range || !range.every(Number.isSafeInteger) || range[0] < 0 || range[1] < range[0])
     return null;
@@ -67,11 +90,14 @@ export async function findL2ProposalInBatch(
       !message.transactionHash
     )
       continue;
-    // Another contract's sendToL1 of the same body is not the message startUpgrade proved.
-    if (!isAddressEqual(decoded.args._sender, await sender())) continue;
     const receipt = await client.getTransactionReceipt({ hash: message.transactionHash });
     if (receipt.status !== "success" || receipt.blockNumber < from || receipt.blockNumber > to)
       continue;
+    // Another transaction's message, or another contract's sendToL1 of the same body, is not the
+    // message startUpgrade proved.
+    const proven = isAtPlace(receipt, place);
+    if (proven === false) continue;
+    if (proven === null && !isAddressEqual(decoded.args._sender, await sender())) continue;
     if (
       !receipt.logs.some(
         (log) =>
