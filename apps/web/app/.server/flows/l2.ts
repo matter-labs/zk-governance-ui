@@ -28,8 +28,14 @@ import {
 } from "../chain/l2-index";
 import { findBlockByTimestamp, getLogs } from "../logs";
 import { type L2Head, l1, l2, network, servedHead } from "../rpc";
-import { callTo, topicOf } from "./common";
-import { L1_MESSENGER, findL2ProposalInBatch, upgradeBatch } from "./l2-batch";
+import { callTo, hasArchiveState, topicOf } from "./common";
+import {
+  L1_MESSENGER,
+  type UpgradeMessagePlace,
+  findL2ProposalInBatch,
+  isAtPlace,
+  upgradeMessagePlace,
+} from "./l2-batch";
 
 // ZKsync Era side of governance: the protocol governor whose executed proposals start L1 upgrades.
 // Its logs come from the L2 governor log index while it is the pinned one; a governor replaced
@@ -40,6 +46,9 @@ import { L1_MESSENGER, findL2ProposalInBatch, upgradeBatch } from "./l2-batch";
 const DAY = 86_400n;
 // An upgrade's L2 execution, before its L1 creation (legacy discovery).
 const DISCOVERY_WINDOW = 21n * DAY;
+// How long a miss is kept when the upgrade's sender was guessed (the node keeps no state where
+// startUpgrade ran): as long as the node's answer that it keeps none (hasArchiveState).
+const GUESSED_MISS_MS = 10 * 60_000;
 // A proposal's state() read at an Era head is served while that head is (4 s).
 const STATE_TTL_MS = 4_000;
 
@@ -320,7 +329,12 @@ async function executedFromIndex(
 export async function findL2ProposalForUpgrade(
   l1Id: Hex,
   creationTimestamp: number,
-  options: { startedTxHash?: Hex; strategy?: "batch" | "legacy"; page?: boolean } = {}
+  options: {
+    startedTxHash?: Hex;
+    startedBlock?: bigint;
+    strategy?: "batch" | "legacy";
+    page?: boolean;
+  } = {}
 ) {
   const match = await matchL2ProposalForUpgrade(l1Id, creationTimestamp, options);
   if (!match) return null;
@@ -378,7 +392,11 @@ export async function l2TxTime(txHash: Hex): Promise<number | null> {
 async function matchL2ProposalForUpgrade(
   l1Id: Hex,
   creationTimestamp: number,
-  { startedTxHash, strategy = "batch" }: { startedTxHash?: Hex; strategy?: "batch" | "legacy" } = {}
+  {
+    startedTxHash,
+    startedBlock,
+    strategy = "batch",
+  }: { startedTxHash?: Hex; startedBlock?: bigint; strategy?: "batch" | "legacy" } = {}
 ) {
   const client = await l2();
   const net = await network();
@@ -386,19 +404,28 @@ async function matchL2ProposalForUpgrade(
   if (!client || !l2Governors.protocol) return null;
   const governor = l2Governors.protocol;
   // Found once and kept; on a dev node (rewound at will, which /resources/refresh follows) for a
-  // minute, as pages read Era.
-  return cached(
-    `l2-for-upgrade:${strategy}:${l1Id}`,
-    isDevNode ? 60_000 : Number.POSITIVE_INFINITY,
-    async () => {
-      if (strategy === "batch" && startedTxHash) {
+  // minute, as pages read Era. A miss on a guessed sender is tried again after GUESSED_MISS_MS.
+  return cachedUntil(`l2-for-upgrade:${strategy}:${l1Id}`, async () => {
+    // Where startUpgrade's proof put the message: the transaction there is the upgrade's, its
+    // sender checked on L1. Null when the start call cannot be read (a contract other than a Safe
+    // sent it): then the sender is read instead.
+    const place = startedTxHash
+      ? await startedAt(startedTxHash, upgradeHandler, l1Id).catch(() => null)
+      : null;
+    // Only a message from it can be the upgrade: read once, when a message's body matches.
+    let sender: Promise<{ address: Address; exact: boolean }> | undefined;
+    let guessed = false;
+    const upgradeSent = async () => {
+      sender ??= senderAtStart(upgradeHandler, startedBlock);
+      const { address, exact } = await sender;
+      if (!exact) guessed = true;
+      return address;
+    };
+    const value = await (async () => {
+      if (strategy === "batch" && place) {
         try {
-          const call = await callTo(startedTxHash, upgradeHandler);
-          const batch = call ? upgradeBatch(call.data, l1Id) : null;
-          if (batch !== null) {
-            const match = await findL2ProposalInBatch(client, l1Id, governor, batch);
-            if (match) return match;
-          }
+          const match = await findL2ProposalInBatch(client, l1Id, governor, place, upgradeSent);
+          if (match) return match;
         } catch {
           // Unsupported RPC methods or unavailable batch history retain the existing discovery path.
         }
@@ -411,24 +438,45 @@ async function matchL2ProposalForUpgrade(
         ? await executedFromIndex(governor, at, created - DISCOVERY_WINDOW, created)
         : await windowLogs(client, governor, created);
       for (const { log, final } of logs) {
-        const message = await l1MessageOf(client, log.transactionHash as Hex, final);
-        if (message && keccak256(message.body) === l1Id) {
-          const { args } = decodeEventLog({
-            abi: l2GovernorAbi,
-            eventName: "ProposalExecuted",
-            data: log.data,
-            topics: log.topics,
-          });
-          return {
-            governor,
-            proposalId: args.proposalId.toString(),
-            executedTx: log.transactionHash as Hex,
-          };
+        // An execution may send several messages: any of them from the upgrade's sender can be
+        // this upgrade.
+        const { messages, receipt } = await l1MessagesOf(client, log.transactionHash as Hex, final);
+        const bodies = messages.filter((m) => keccak256(m.body) === l1Id);
+        if (bodies.length === 0) continue;
+        // The transaction startUpgrade proved, or else one with a message from its sender.
+        const proven = place ? isAtPlace(receipt, place) : null;
+        if (proven === false) continue;
+        if (proven === null) {
+          const from = await upgradeSent();
+          if (!bodies.some((m) => isAddressEqual(m.sender, from))) continue;
         }
+        const { args } = decodeEventLog({
+          abi: l2GovernorAbi,
+          eventName: "ProposalExecuted",
+          data: log.data,
+          topics: log.topics,
+        });
+        return {
+          governor,
+          proposalId: args.proposalId.toString(),
+          executedTx: log.transactionHash as Hex,
+        };
       }
       return null;
-    }
-  );
+    })();
+    const ttlMs = isDevNode ? 60_000 : value === null && guessed ? GUESSED_MISS_MS : FOREVER;
+    return { value, ttlMs };
+  });
+}
+
+/** Where the start call put the upgrade's message (see upgradeMessagePlace). */
+async function startedAt(
+  txHash: Hex,
+  handler: Address,
+  l1Id: Hex
+): Promise<UpgradeMessagePlace | null> {
+  const call = await callTo(txHash, handler);
+  return call ? upgradeMessagePlace(call.data, l1Id) : null;
 }
 
 async function windowLogs(client: PublicClient, governor: Address, created: bigint) {
@@ -444,30 +492,97 @@ async function windowLogs(client: PublicClient, governor: Address, created: bigi
   return logs.map((log) => ({ log, final: false }));
 }
 
-/** Kept for good only when the execution is final: its receipt never changes. */
-function l1MessageOf(client: PublicClient, txHash: Hex, final = false) {
-  return final
-    ? cached(`l2-message:${txHash.toLowerCase()}`, FOREVER, () => readL1Message(client, txHash))
-    : readL1Message(client, txHash);
+/**
+ * The one L2 sender whose messages startUpgrade proves: the handler's L2_PROTOCOL_GOVERNOR (the
+ * protocol governor's timelock). A withdrawal or another contract's sendToL1 is never an upgrade.
+ */
+function upgradeSender(handler: Address, at: { blockNumber?: bigint } = {}) {
+  return l1.readContract({
+    address: handler,
+    abi: upgradeHandlerAbi,
+    functionName: "L2_PROTOCOL_GOVERNOR",
+    ...at,
+  });
 }
 
-async function readL1Message(client: PublicClient, txHash: Hex) {
+/**
+ * The sender startUpgrade checked when it ran in block `startedBlock`: L2_PROTOCOL_GOVERNOR in the
+ * state before that block (a handler upgrade may change it later). Without the block, or on a node
+ * that keeps no state there, the current one, a guess (`exact` false). Rejects when the node gives
+ * no answer.
+ */
+async function senderAtStart(
+  handler: Address,
+  startedBlock?: bigint
+): Promise<{ address: Address; exact: boolean }> {
+  const current = async () => ({ address: await upgradeSender(handler), exact: false });
+  if (startedBlock === undefined || startedBlock <= 0n) return current();
+  const before = startedBlock - 1n;
+  try {
+    return { address: await upgradeSender(handler, { blockNumber: before }), exact: true };
+  } catch (error) {
+    if (await hasArchiveState(handler, before)) throw error;
+    return current();
+  }
+}
+
+/** Kept for good only when the execution is final: its receipt never changes. */
+function l1MessagesOf(client: PublicClient, txHash: Hex, final = false) {
+  return final
+    ? cached(`l2-messages:${txHash.toLowerCase()}`, FOREVER, () => readL1Messages(client, txHash))
+    : readL1Messages(client, txHash);
+}
+
+/** An L2 → L1 log as Era's receipts list them (zksync formatters on the L2 client). */
+type EraL2ToL1Log = { sender: Address; key: Hex; value: Hex };
+
+/**
+ * Every message the transaction sent to L1, from any sender, in order. `logIndex` is the message's
+ * place among the transaction's L2 → L1 logs, the index zks_getL2ToL1LogProof takes (null when the
+ * receipt lists L2 → L1 logs but not this message's). L1Messenger.sendToL1 makes one log per
+ * message: from the messenger, keyed by the message's sender, valued by its hash.
+ */
+async function readL1Messages(client: PublicClient, txHash: Hex) {
   const receipt = await client.getTransactionReceipt({ hash: txHash });
-  const log = receipt.logs.find(
-    (l) =>
-      isAddressEqual(l.address, L1_MESSENGER) &&
-      l.topics[0] === topicOf(l1MessengerEventAbi, "L1MessageSent")
-  );
-  if (!log) return null;
-  const { args } = decodeEventLog({ abi: l1MessengerEventAbi, data: log.data, topics: log.topics });
-  return { body: args._message, receipt };
+  const l2ToL1Logs = (receipt as { l2ToL1Logs?: readonly EraL2ToL1Log[] }).l2ToL1Logs ?? [];
+  const taken = new Set<number>();
+  const messages = receipt.logs
+    .filter(
+      (l) =>
+        isAddressEqual(l.address, L1_MESSENGER) &&
+        l.topics[0] === topicOf(l1MessengerEventAbi, "L1MessageSent")
+    )
+    .map((log, position) => {
+      const { args } = decodeEventLog({
+        abi: l1MessengerEventAbi,
+        data: log.data,
+        topics: log.topics,
+      });
+      const sent = { body: args._message, sender: args._sender };
+      // A receipt without L2 → L1 logs (an RPC that leaves them out; a message always makes one):
+      // the message's place among the messages, its log's index unless the transaction made other
+      // L2 → L1 logs before it (0 for a single message, as before the logs were read).
+      if (l2ToL1Logs.length === 0) return { ...sent, logIndex: position };
+      const hash = keccak256(args._message);
+      // The same message sent twice has two logs: each message takes the first one left.
+      const index = l2ToL1Logs.findIndex(
+        (l, i) =>
+          !taken.has(i) &&
+          isAddressEqual(l.sender, L1_MESSENGER) &&
+          l.value.toLowerCase() === hash.toLowerCase() &&
+          BigInt(l.key) === BigInt(args._sender)
+      );
+      if (index >= 0) taken.add(index);
+      return { ...sent, logIndex: index >= 0 ? index : null };
+    });
+  return { messages, receipt };
 }
 
 // Kept once Era has it (it never changes once the batch is sealed), not while it is missing.
 // Never rejects.
-function logProofOf(client: PublicClient, txHash: Hex) {
-  return cachedUntil(`l2-log-proof:${txHash.toLowerCase()}`, async () => {
-    const proof = await getLogProof(client as never, { txHash, index: 0 }).catch(() => null);
+function logProofOf(client: PublicClient, txHash: Hex, index: number) {
+  return cachedUntil(`l2-log-proof:${txHash.toLowerCase()}:${index}`, async () => {
+    const proof = await getLogProof(client as never, { txHash, index }).catch(() => null);
     return { value: proof, ttlMs: proof ? FOREVER : 0 };
   });
 }
@@ -475,6 +590,12 @@ function logProofOf(client: PublicClient, txHash: Hex) {
 export type NotStartedUpgrade = {
   l2ProposalId: Hex;
   executedTx: Hex;
+  /**
+   * Which of the execution's upgrade messages this is (from 0), of how many: an execution may send
+   * several, each its own upgrade. Only the messages startUpgrade takes count (those from the
+   * handler's L2_PROTOCOL_GOVERNOR). Null for what holds for the whole execution.
+   */
+  message: { index: number; of: number } | null;
 } & (
   | {
       ok: true;
@@ -525,8 +646,21 @@ async function readNotStarted(
         log,
         final: false,
       }));
+  // Read once, when an execution sent a message: the L1 head requests read at (not asking the
+  // node; 'latest' when none is known), and there the one L2 sender whose messages startUpgrade
+  // proves, so a message from any other sender is never an upgrade.
+  let readOnL1: Promise<{ at: { blockNumber?: bigint }; sender: Address }> | undefined;
+  const onL1 = () => {
+    readOnL1 ??= (async () => {
+      const head = await (servedHead() ?? Promise.resolve(null)).catch(() => null);
+      const at: { blockNumber?: bigint } =
+        head && !net.isDevNode ? { blockNumber: head.number } : {};
+      return { at, sender: await upgradeSender(net.upgradeHandler, at) };
+    })();
+    return readOnL1;
+  };
   const results = await Promise.all(
-    logs.map(async ({ log, final }): Promise<NotStartedUpgrade | null> => {
+    logs.map(async ({ log, final }): Promise<NotStartedUpgrade[]> => {
       const { args } = decodeEventLog({
         abi: l2GovernorAbi,
         eventName: "ProposalExecuted",
@@ -535,56 +669,71 @@ async function readNotStarted(
       });
       const l2ProposalId = numberToHex(args.proposalId);
       const executedTx = log.transactionHash as Hex;
-      const message = await l1MessageOf(client, executedTx, final);
-      if (!message)
-        return {
-          l2ProposalId,
-          executedTx,
-          ok: false,
-          error: "No L2 → L1 message in the execution",
-        };
-      const l1ProposalId = keccak256(message.body);
-      // At the L1 head requests read now (not asking the node), or 'latest' when none is known.
-      const head = await (servedHead() ?? Promise.resolve(null)).catch(() => null);
-      const state = await l1.readContract({
-        address: net.upgradeHandler,
-        abi: upgradeHandlerAbi,
-        functionName: "upgradeState",
-        args: [l1ProposalId],
-        ...(head && !net.isDevNode ? { blockNumber: head.number } : {}),
-      });
-      if (state !== 0) return null;
+      const { messages: sent, receipt: read } = await l1MessagesOf(client, executedTx, final);
+      const none = (error: string): NotStartedUpgrade[] => [
+        { l2ProposalId, executedTx, message: null, ok: false, error },
+      ];
+      if (sent.length === 0) return none("No L2 → L1 message in the execution");
+      const { at, sender } = await onL1();
+      // A withdrawal or another contract's sendToL1 in the same execution is not an upgrade.
+      const messages = sent.filter((m) => isAddressEqual(m.sender, sender));
+      if (messages.length === 0)
+        return none("No L2 → L1 message from the protocol governor's timelock in the execution");
+      // Each message is its own upgrade; one sent twice is listed once.
+      const unique = messages
+        .map((m, index) => ({ ...m, index, l1ProposalId: keccak256(m.body) }))
+        .filter((m, i, all) => all.findIndex((n) => n.l1ProposalId === m.l1ProposalId) === i);
+      const states = await Promise.all(
+        unique.map((m) =>
+          l1.readContract({
+            address: net.upgradeHandler,
+            abi: upgradeHandlerAbi,
+            functionName: "upgradeState",
+            args: [m.l1ProposalId],
+            ...at,
+          })
+        )
+      );
+      const waiting = unique.filter((_, i) => states[i] === 0);
+      if (waiting.length === 0) return [];
       // Era receipts carry batch fields (zksync formatters on the L2 client).
-      const receipt = message.receipt as typeof message.receipt & {
+      const receipt = read as typeof read & {
         l1BatchNumber: bigint | null;
         l1BatchTxIndex: bigint | null;
       };
-      if (receipt.l1BatchNumber === null) {
-        return { l2ProposalId, executedTx, ok: false, error: "Not included in an L1 batch yet" };
-      }
-      const proof = await logProofOf(client, executedTx);
-      if (!proof)
-        return {
-          l2ProposalId,
-          executedTx,
-          ok: false,
-          error: "L2 → L1 log proof not available yet",
-        };
-      return {
-        l2ProposalId,
-        executedTx,
-        ok: true,
-        l1ProposalId,
-        data: {
-          l2BatchNumber: numberToHex(receipt.l1BatchNumber),
-          l2MessageIndex: numberToHex(proof.id),
-          l2TxNumberInBatch:
-            receipt.l1BatchTxIndex !== null ? numberToHex(receipt.l1BatchTxIndex) : null,
-          proof: proof.proof,
-          proposal: message.body,
-        },
-      };
+      const l2BatchNumber = receipt.l1BatchNumber;
+      if (l2BatchNumber === null) return none("Not included in an L1 batch yet");
+      return Promise.all(
+        waiting.map(async (m): Promise<NotStartedUpgrade> => {
+          const about = {
+            l2ProposalId,
+            executedTx,
+            message: { index: m.index, of: messages.length },
+          };
+          if (m.logIndex === null)
+            return {
+              ...about,
+              ok: false,
+              error: "The execution's receipt lists no L2 → L1 log for this message",
+            };
+          const proof = await logProofOf(client, executedTx, m.logIndex);
+          if (!proof) return { ...about, ok: false, error: "L2 → L1 log proof not available yet" };
+          return {
+            ...about,
+            ok: true,
+            l1ProposalId: m.l1ProposalId,
+            data: {
+              l2BatchNumber: numberToHex(l2BatchNumber),
+              l2MessageIndex: numberToHex(proof.id),
+              l2TxNumberInBatch:
+                receipt.l1BatchTxIndex !== null ? numberToHex(receipt.l1BatchTxIndex) : null,
+              proof: proof.proof,
+              proposal: m.body,
+            },
+          };
+        })
+      );
     })
   );
-  return results.filter((r): r is NotStartedUpgrade => r !== null);
+  return results.flat();
 }

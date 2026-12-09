@@ -55,6 +55,7 @@ async function startable(found: Promise<NotStartedUpgrade[]>) {
         return {
           l2ProposalId: item.l2ProposalId,
           executedTx: item.executedTx,
+          message: item.message,
           ok: false as const,
           error: "Its L2 → L1 message is not an upgrade proposal",
           ...about,
@@ -143,7 +144,10 @@ export default function StartUpgrade() {
             ) : (
               <div className="space-y-4">
                 {list.map((item) => (
-                  <Card key={item.l2ProposalId} className="space-y-3 p-6">
+                  <Card
+                    key={`${item.l2ProposalId}:${item.message?.index ?? "execution"}`}
+                    className="space-y-3 p-6"
+                  >
                     {item.title && (
                       <p
                         className="font-semibold text-base text-navy-800"
@@ -155,6 +159,15 @@ export default function StartUpgrade() {
                     <p className="font-medium text-slate-950">
                       L2 proposal{" "}
                       <span className="mono">{BigInt(item.l2ProposalId).toString()}</span>
+                      {item.message && item.message.of > 1 && (
+                        <span
+                          className="font-normal text-slate-600"
+                          data-testid="startable-message"
+                        >
+                          {" "}
+                          · L2 → L1 message {item.message.index + 1} of {item.message.of}
+                        </span>
+                      )}
                     </p>
                     <p className="text-slate-600 text-sm">
                       Executed on ZKsync Era
